@@ -5,12 +5,16 @@
 #endif
 
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <iphlpapi.h>
 //#include <stdio.h>
 //#include <stdlib.h>
 
 #include <iostream>
-using namespace std;	
+#include <vector>
+#include <cstring>
+#include <cstdlib>
+using namespace std;
 
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -92,7 +96,7 @@ void controlc() {
 
 void version()
 {
-		cout << "arp-ping.exe 0.45  September 29 2016" << endl;
+		cout << "arp-ping.exe 0.6  December 30 2026" << endl;
 		cout << "compiled: " << __DATE__ << " " << __TIME__ << endl;
 		cout << endl;
 		cout << "arp-ping.exe by Eli Fulkerson " << endl;
@@ -122,6 +126,18 @@ void usage()
 	printf("\n");
 
 	exit(1);
+}
+
+// Return the value that follows a value-taking option, after confirming one
+// actually exists.  Without this guard, "arp-ping.exe -n" (with nothing after
+// it) would read argv[argc] (NULL) and crash.  usage() exits, so on the
+// missing-value path this never returns.
+char* require_value(int argc, char **argv, unsigned int &i, char opt) {
+	if (i + 1 >= (unsigned int) argc) {
+		cout << "Error: option -" << opt << " requires a value." << endl;
+		usage();
+	}
+	return argv[++i];
 }
 
 void print_error( DWORD errcode) {
@@ -154,28 +170,108 @@ void print_error( DWORD errcode) {
 
 }
 
-u_long LookupAddress(const char* pcHost)
-{
-	in_addr Address;
-    u_long nRemoteAddr = inet_addr(pcHost);
-	bool was_a_name = false;
+// Physical (MAC) addresses of this machine's own network adapters.  Populated
+// once at startup by collect_local_macs().
+struct LocalMac {
+	BYTE bytes[8];
+	ULONG len;
+};
+std::vector<LocalMac> local_macs;
 
-    if (nRemoteAddr == INADDR_NONE) {
-        // pcHost isn't a dotted IP, so resolve it through DNS
-        hostent* pHE = gethostbyname(pcHost);
-		
-        if (pHE == 0) {
-            return INADDR_NONE;
-        }
-        nRemoteAddr = *((u_long*)pHE->h_addr_list[0]);
-		was_a_name = true;
+// Enumerate the local adapters and remember each adapter's MAC address.
+// This is the basis of the defensive validation: SendARP answers certain
+// destinations (subnet broadcast, the network address, the host's own IP,
+// etc.) internally by handing back the local adapter's MAC without ever
+// emitting an ARP request.  By knowing our own MACs we can recognise and flag
+// those replies instead of presenting them as a genuine remote host.
+void collect_local_macs() {
+	ULONG buflen = 15000;
+	IP_ADAPTER_ADDRESSES *addrs = NULL;
+	ULONG ret = ERROR_BUFFER_OVERFLOW;
+	int tries = 0;
 
-    }
-	if (was_a_name) {
-		memcpy(&Address, &nRemoteAddr, sizeof(u_long)); 
-		cout << "DNS: " << pcHost << " is " << inet_ntoa(Address) << endl;
+	while (ret == ERROR_BUFFER_OVERFLOW && tries < 3) {
+		addrs = (IP_ADAPTER_ADDRESSES *) malloc(buflen);
+		if (addrs == NULL) {
+			return;
+		}
+		ret = GetAdaptersAddresses(AF_UNSPEC,
+			GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST |
+			GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+			NULL, addrs, &buflen);
+		if (ret == ERROR_BUFFER_OVERFLOW) {
+			free(addrs);
+			addrs = NULL;
+			tries++;
+		}
 	}
-    return nRemoteAddr;
+
+	if (ret == NO_ERROR && addrs != NULL) {
+		for (IP_ADAPTER_ADDRESSES *a = addrs; a != NULL; a = a->Next) {
+			if (a->PhysicalAddressLength == 0) {
+				continue;
+			}
+			LocalMac m;
+			m.len = a->PhysicalAddressLength;
+			if (m.len > sizeof(m.bytes)) {
+				m.len = sizeof(m.bytes);
+			}
+			memcpy(m.bytes, a->PhysicalAddress, m.len);
+			local_macs.push_back(m);
+		}
+	}
+
+	if (addrs != NULL) {
+		free(addrs);
+	}
+}
+
+// True if the given MAC belongs to one of this machine's own adapters.
+bool is_local_mac(const BYTE *mac, ULONG len) {
+	for (size_t j = 0; j < local_macs.size(); j++) {
+		if (local_macs[j].len == len &&
+			memcmp(local_macs[j].bytes, mac, len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Resolve pcHost (a dotted IPv4 literal or a DNS name) to an IPv4 address.
+// Returns true on success and writes the address (network byte order) to out.
+// Uses inet_pton()/getaddrinfo()/inet_ntop() rather than the deprecated,
+// IPv4-only, non-thread-safe inet_addr()/gethostbyname()/inet_ntoa().  ARP is
+// an IPv4 protocol, so resolution is deliberately restricted to AF_INET.
+bool LookupAddress(const char* pcHost, IPAddr &out)
+{
+	in_addr addr;
+
+	// Is it already a dotted IPv4 literal?  (inet_pton returns 1 on success.)
+	if (inet_pton(AF_INET, pcHost, &addr) == 1) {
+		out = addr.s_addr;
+		return true;
+	}
+
+	// Otherwise resolve it through DNS, IPv4 only.
+	struct addrinfo hints;
+	struct addrinfo *result = NULL;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+
+	if (getaddrinfo(pcHost, NULL, &hints, &result) != 0 || result == NULL) {
+		return false;
+	}
+
+	struct sockaddr_in *sa = (struct sockaddr_in *) result->ai_addr;
+	out = sa->sin_addr.s_addr;
+
+	char ipstr[INET_ADDRSTRLEN];
+	inet_ntop(AF_INET, &sa->sin_addr, ipstr, sizeof(ipstr));
+	cout << "DNS: " << pcHost << " is " << ipstr << endl;
+
+	freeaddrinfo(result);
+	return true;
 }
 
 int __cdecl main(int argc, char **argv)
@@ -224,11 +320,15 @@ int __cdecl main(int argc, char **argv)
 	// Start Winsock up
     WSAData wsaData;
 	int nCode;
-    if ((nCode = WSAStartup(MAKEWORD(1, 1), &wsaData)) != 0) {
+    if ((nCode = WSAStartup(MAKEWORD(2, 2), &wsaData)) != 0) {
 		cout << "WSAStartup() returned error code " << nCode << "." <<
 				endl;
         return 255;
     }
+
+	// Remember our own adapter MACs so we can flag SendARP replies that are
+	// answered locally rather than by a real remote host (see below).
+	collect_local_macs();
 
     if (argc > 1) {
         for (i = 1; i < (unsigned int) argc; i++) {
@@ -241,7 +341,7 @@ int __cdecl main(int argc, char **argv)
 					print_dots = true;
 					break;
 				case 'm':
-					minimum_milliseconds = atoi(argv[++i]);
+					minimum_milliseconds = atoi(require_value(argc, argv, i, 'm'));
 					break;
 				case 'l':
 					verbose = true;
@@ -249,12 +349,19 @@ int __cdecl main(int argc, char **argv)
 				case 'd':
 					clear_arp = 1;
 					break;
-                case 's':
-                    SrcIpString = argv[++i];
-                    SrcIp = inet_addr(SrcIpString);
+                case 's': {
+                    SrcIpString = require_value(argc, argv, i, 's');
+                    in_addr srcAddr;
+                    if (inet_pton(AF_INET, SrcIpString, &srcAddr) == 1) {
+                        SrcIp = srcAddr.s_addr;
+                    } else {
+                        cout << "Error: invalid source IP address: " << SrcIpString << endl;
+                        usage();
+                    }
                     break;
+                }
 				case 'n':
-					times_to_ping = atoi(argv[++i]);
+					times_to_ping = atoi(require_value(argc, argv, i, 'n'));
 					break;
 				case 't':
 					times_to_ping = -1;
@@ -263,10 +370,10 @@ int __cdecl main(int argc, char **argv)
 					auto_exit_on_success = 1;
 					break;
 				case 'i':
-					ping_interval = atoi(argv[++i]);
+					ping_interval = atoi(require_value(argc, argv, i, 'i'));
 					break;
 				case 'w':
-					wait_milliseconds = atoi(argv[++i]);
+					wait_milliseconds = atoi(require_value(argc, argv, i, 'w'));
 					break;
 				case 'v':
 					version();
@@ -295,9 +402,7 @@ int __cdecl main(int argc, char **argv)
     if (DestIpString == NULL || DestIpString[0] == '\0')
         usage();
 
-	DestIp = LookupAddress(DestIpString);
-
-	if (DestIp == INADDR_NONE) {
+	if (!LookupAddress(DestIpString, DestIp)) {
 		cout << "Error: could not determine IP address for " << DestIpString << endl;
 		return 255;
 	}
@@ -354,16 +459,16 @@ int __cdecl main(int argc, char **argv)
 
 		
 
-		// Timestamp variablees
+		// Timestamp variables
 		time_t rawtime;
-		struct tm * timeinfo;
+		struct tm timeinfo;
 		char dateStr [11];
 		char timeStr [9];
 		if (show_timestamp == 1) {
-			_strtime( timeStr );
 			time ( &rawtime );
-			timeinfo = localtime ( &rawtime );
-			strftime(dateStr, 11, "%Y:%m:%d",timeinfo);
+			localtime_s( &timeinfo, &rawtime );
+			strftime(dateStr, sizeof(dateStr), "%Y:%m:%d", &timeinfo);
+			strftime(timeStr, sizeof(timeStr), "%H:%M:%S", &timeinfo);
 			cout << dateStr << " " << timeStr << " ";
 		}
 
@@ -414,6 +519,34 @@ int __cdecl main(int argc, char **argv)
 		cout << response_time << "ms";
 		cout << endl;
 
+		// Defensive validation of the reply.  SendARP resolves some
+		// destinations internally and returns a MAC without ever putting an
+		// ARP request on the wire, so the "reply" does not identify a remote
+		// host.  Known cases: the subnet broadcast (e.g. 192.168.1.255), the
+		// network address, multicast, and the host's own IP.  Flag them so the
+		// MAC above is not mistaken for a genuine on-segment neighbour.
+		if (dwRetVal == NO_ERROR) {
+			unsigned char first_octet = (unsigned char) (DestIp & 0xFF);
+			BYTE *replyMac = (BYTE *) &MacAddr;
+
+			if (DestIp == INADDR_BROADCAST) {
+				// inet_pton() parses 255.255.255.255 correctly, so this target
+				// now reaches SendARP (which answers it locally).
+				cout << "  Note: " << DestIpString << " is the limited broadcast "
+					<< "address; SendARP does not ARP for it, so the MAC above is "
+					<< "local, not a remote host." << endl;
+			} else if (first_octet >= 224 && first_octet <= 239) {
+				cout << "  Note: " << DestIpString << " is a multicast address; "
+					<< "SendARP does not use ARP to resolve multicast, so the MAC "
+					<< "above does not identify a host." << endl;
+			} else if (is_local_mac(replyMac, PhysAddrLen)) {
+				cout << "  Note: the reply MAC matches a local network adapter.  "
+					<< "The target is likely a broadcast, network, or local "
+					<< "address that SendARP answered internally without sending "
+					<< "an ARP request on the wire." << endl;
+			}
+		}
+
 		number_of_pings++;
 		loopcounter++;
 		if ((loopcounter == times_to_ping) || ((auto_exit_on_success == 1) && (success_counter > 0))) {
@@ -448,7 +581,7 @@ cout << endl << "Ping statistics for " << DestIpString << "/arp" << endl;
 			cout << "Approximate trip times in milli-seconds:" << endl;
 		}
 		cout.precision(3);
-		cout << "     Minimum = " << lowest_ping << "ms, Maximum = " << max_ping << "ms, Average = " << running_total_ms/number_of_pings << "ms" <<endl;
+		cout << "     Minimum = " << lowest_ping << "ms, Maximum = " << max_ping << "ms, Average = " << running_total_ms/success_counter << "ms" <<endl;
 	} else {
 		cout << "Was unable to connect, cannot provide trip statistics." << endl;
 	}
