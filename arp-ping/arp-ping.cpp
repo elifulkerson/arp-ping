@@ -158,7 +158,7 @@ void usage()
 	printf("\t-t    : ping until stopped with CTRL-C\n");
 	printf("\t-x    : exit immediately after successful ping\n");
 	printf("\t-i X  : ping every X seconds\n");
-	printf("\t-d    : clear the ARP cache before each ping (requires Administrator)\n");
+	printf("\t-d    : obsolete, does nothing (was only needed on Windows XP)\n");
 	printf("\t-c    : include date and time on each line\n");
 	printf("\t-m X  : ignore failures that take less than X milliseconds\n");
 	printf("\t-.	: print a dot (.) for every ignored failure\n");
@@ -352,7 +352,6 @@ int __cdecl main(int argc, char **argv)
 	int times_to_ping = 4;
 	int auto_exit_on_success = 0;
 	int ping_interval = 1;
-	int clear_arp = 0;
 	int show_timestamp = 0;
 
 	int loopcounter = 0;
@@ -403,7 +402,8 @@ int __cdecl main(int argc, char **argv)
 					verbose = true;
 					break;
 				case 'd':
-					clear_arp = 1;
+					// Obsolete: cleared the ARP cache, because SendARP could answer
+					// from it on Windows XP.  Still accepted for old scripts.
 					break;
                 case 's': {
                     SrcIpString = require_value(argc, argv, i, 's');
@@ -475,22 +475,7 @@ int __cdecl main(int argc, char **argv)
 		return 255;
 	}
 
-	bool flush_warned = false;
-
 	while ( (loopcounter < times_to_ping || times_to_ping == -1 ) && CTRL_C_ABORT == 0) {
-
-		if (clear_arp == 1) {
-			// index 0 means every interface
-			DWORD flush_ret = FlushIpNetTable2(AF_INET, 0);
-			if (flush_ret != NO_ERROR && !flush_warned) {
-				flush_warned = true;
-				if (flush_ret == ERROR_ACCESS_DENIED) {
-					cout << "Warning: could not clear the ARP cache.  -d requires Administrator." << endl;
-				} else {
-					cout << "Warning: could not clear the ARP cache (error " << flush_ret << ")." << endl;
-				}
-			}
-		}
 
 		bool done = false;
 		bool timed_out = false;
