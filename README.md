@@ -93,10 +93,10 @@ has to wait for the earlier lookup to finish, and may time out as well.
 ## Building
 
 Open `arp-ping.sln` in Visual Studio 2022 with the "Desktop development with C++"
-workload, choose **Release** and **x86** or **x64**, and build. The result is a
-single exe that needs no extra DLLs.
+workload, choose **Release** and **x64**, and build. The result is
+`x64\Release\arp-ping.exe`, a single file that needs no extra DLLs.
 
-arp-ping is supported on Windows 11.
+arp-ping is 64-bit only and is supported on Windows 11.
 
 ## License
 
