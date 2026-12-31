@@ -466,7 +466,6 @@ int __cdecl main(int argc, char **argv)
 	const char *untestable = untestable_reason(DestIp);
 	if (untestable != NULL) {
 		cout << "Not tested: " << DestIpString << " is " << untestable << "." << endl;
-		cout << "Windows does not send an ARP request for it, so there is nothing to time." << endl;
 		WSACleanup();
 		return 4;
 	}
