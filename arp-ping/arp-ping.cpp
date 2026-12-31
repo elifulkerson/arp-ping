@@ -7,140 +7,134 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
-//#include <stdio.h>
-//#include <stdlib.h>
 
-#include <iostream>
-#include <vector>
-#include <cstring>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <iostream>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <vector>
 using namespace std;
 
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 
-int CTRL_C_ABORT;
+// Set by the console control handler, which Windows runs on its own thread.
+std::atomic<int> CTRL_C_ABORT(0);
 
-#include <thread>
-#include <mutex>
-#include <condition_variable>
-#include <memory>
-#include <chrono>
+typedef std::chrono::steady_clock Clock;
 
-// --- Timed ARP probe ------------------------------------------------------
-// SendARP() is synchronous and uninterruptible: it blocks until the target
-// resolves or the Windows stack's own ARP timeout elapses, and there is no
-// way to cancel it or hand it a deadline.  To honour the -w option we run each
-// SendARP on a throwaway worker thread and have the main thread wait on it for
-// at most wait_ms.  If the worker doesn't finish in time we abandon it (it is
-// detached and left to finish and free itself once SendARP finally returns)
-// and carry on.  This bounds how long we WAIT, not the call itself.
-
-// Shared between the main thread and one worker.  Held via shared_ptr so it
-// outlives an abandoned worker: the detached thread keeps the last reference
-// until SendARP returns, so writing into it after a timeout is always safe.
-struct ArpProbeState {
-	std::mutex m;
-	std::condition_variable cv;
-	bool done;
-	DWORD ret;
-	ULONG mac[2];
-	ULONG physLen;
-	double response_ms;
-
-	ArpProbeState() : done(false), ret(0), physLen(6), response_ms(0.0) {
-		memset(mac, 0xff, sizeof(mac));
-	}
-};
+static double ms_since(Clock::time_point start) {
+	return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
 
 // What the main loop gets back from one probe.
 struct ArpResult {
 	bool completed;     // true if SendARP returned before the deadline
-	DWORD ret;          // SendARP return code (meaningful only if completed)
+	DWORD ret;          // SendARP return code (WAIT_TIMEOUT if not completed)
 	ULONG mac[2];       // resolved MAC (meaningful if completed && ret==NO_ERROR)
 	ULONG physLen;      // MAC length
-	double response_ms; // measured duration in milliseconds
+	double response_ms; // duration of the call, or how long we waited for it
 };
 
-// Worker body: do the one blocking SendARP, time it, publish the result.
-static void arp_worker(std::shared_ptr<ArpProbeState> st, IPAddr dest, IPAddr src) {
-	ULONG mac[2];
-	memset(mac, 0xff, sizeof(mac));
-	ULONG physLen = 6;
-
-	LARGE_INTEGER freq, t1, t2;
-	QueryPerformanceFrequency(&freq);
-	QueryPerformanceCounter(&t1);
-	DWORD ret = SendARP(dest, src, mac, &physLen);
-	QueryPerformanceCounter(&t2);
-
-	double ms = (double) ((t2.QuadPart - t1.QuadPart) * 1000.0 / (double) freq.QuadPart);
-
-	{
-		std::lock_guard<std::mutex> lk(st->m);
-		st->ret = ret;
-		memcpy(st->mac, mac, sizeof(mac));
-		st->physLen = physLen;
-		st->response_ms = ms;
-		st->done = true;
-	}
-	st->cv.notify_one();
-}
-
-// Issue one ARP probe and wait up to wait_ms for it.  wait_ms < 0 means wait
-// indefinitely (equivalent to a plain blocking SendARP).  Never blocks longer
-// than wait_ms; on timeout result.completed is false.
-static ArpResult send_arp_timed(IPAddr dest, IPAddr src, int wait_ms) {
-	std::shared_ptr<ArpProbeState> st = std::make_shared<ArpProbeState>();
-
-	LARGE_INTEGER freq, t1;
-	QueryPerformanceFrequency(&freq);
-	QueryPerformanceCounter(&t1);
-
-	std::thread(arp_worker, st, dest, src).detach();
-
-	ArpResult r;
-	r.completed = false;
-	r.ret = WAIT_TIMEOUT;
-	r.physLen = 6;
-	r.response_ms = 0.0;
-	memset(r.mac, 0xff, sizeof(r.mac));
-
-	std::unique_lock<std::mutex> lk(st->m);
-	bool finished;
-	if (wait_ms < 0) {
-		st->cv.wait(lk, [&st]{ return st->done; });
-		finished = true;
-	} else {
-		finished = st->cv.wait_for(lk, std::chrono::milliseconds(wait_ms),
-								   [&st]{ return st->done; });
+// SendARP() blocks until it is finished and can't be cancelled or given a
+// deadline.  To support -w and -p, one worker thread makes the calls and the
+// main thread waits on it for as long as it is willing to.
+//
+// There is only ever one worker.  If a probe times out, its SendARP call is
+// still running, so the next probe first waits (within its own deadline) for
+// that call to finish.  The stale result is thrown away.
+class ArpWorker {
+public:
+	ArpWorker() : busy(false), dest(0), src(0) {
+		std::thread(&ArpWorker::run, this).detach();
 	}
 
-	if (finished) {
-		r.completed = true;
-		r.ret = st->ret;
-		memcpy(r.mac, st->mac, sizeof(r.mac));
-		r.physLen = st->physLen;
-		r.response_ms = st->response_ms;
-	} else {
-		// Timed out: record how long we actually waited and move on.  The
-		// detached worker keeps st alive until SendARP eventually returns.
-		LARGE_INTEGER t2;
-		QueryPerformanceCounter(&t2);
-		r.response_ms = (double) ((t2.QuadPart - t1.QuadPart) * 1000.0 / (double) freq.QuadPart);
-	}
-	return r;
-}
+	// Wait at most wait_ms for a reply.  wait_ms < 0 means no limit.
+	ArpResult probe(IPAddr dest_ip, IPAddr src_ip, int wait_ms) {
+		Clock::time_point start = Clock::now();
+		std::unique_lock<std::mutex> lk(m);
 
-void controlc() {
-	if (CTRL_C_ABORT == 1) {
+		if (wait_idle(lk, start, wait_ms)) {
+			dest = dest_ip;
+			src = src_ip;
+			busy = true;
+			cv.notify_all();
+			if (wait_idle(lk, start, wait_ms)) {
+				return result;
+			}
+		}
+
+		ArpResult r;
+		r.completed = false;
+		r.ret = WAIT_TIMEOUT;
+		memset(r.mac, 0xff, sizeof(r.mac));
+		r.physLen = 6;
+		r.response_ms = ms_since(start);
+		return r;
+	}
+
+private:
+	std::mutex m;
+	std::condition_variable cv;
+	bool busy;          // a request is waiting for, or being run by, the worker
+	IPAddr dest;
+	IPAddr src;
+	ArpResult result;
+
+	bool wait_idle(std::unique_lock<std::mutex> &lk, Clock::time_point start, int wait_ms) {
+		if (wait_ms < 0) {
+			cv.wait(lk, [this]{ return !busy; });
+			return true;
+		}
+		return cv.wait_until(lk, start + std::chrono::milliseconds(wait_ms),
+			[this]{ return !busy; });
+	}
+
+	void run() {
+		std::unique_lock<std::mutex> lk(m);
+		for (;;) {
+			cv.wait(lk, [this]{ return busy; });
+			IPAddr d = dest;
+			IPAddr s = src;
+			lk.unlock();
+
+			ArpResult r;
+			r.completed = true;
+			memset(r.mac, 0xff, sizeof(r.mac));
+			r.physLen = 6;
+			Clock::time_point start = Clock::now();
+			r.ret = SendARP(d, s, r.mac, &r.physLen);
+			r.response_ms = ms_since(start);
+
+			lk.lock();
+			result = r;
+			busy = false;
+			cv.notify_all();
+		}
+	}
+};
+
+BOOL WINAPI controlc(DWORD event) {
+	if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) {
+		return FALSE;	// window closing, logoff etc: let Windows end us
+	}
+	if (CTRL_C_ABORT.exchange(1) == 1) {
 		cout << "Hard Abort." << endl;
-		exit(1);
+		fflush(stdout);
+		_exit(1);	// not exit(): the main thread is still running
 	}
 	cout << "Soft abort.  CTRL-C again for Hard abort." << endl;
-	CTRL_C_ABORT = 1;
-	//return true;
-	
+	return TRUE;
 }
 
 void version()
@@ -164,15 +158,19 @@ void usage()
 	printf("\t-t    : ping until stopped with CTRL-C\n");
 	printf("\t-x    : exit immediately after successful ping\n");
 	printf("\t-i X  : ping every X seconds\n");
-	printf("\t-d    : do an 'arp -d *' between pings (requires Administrator)\n");
-	printf("\t        (-d prevents cached ARP responses on Windows XP.)\n");
+	printf("\t-d    : clear the ARP cache before each ping (requires Administrator)\n");
 	printf("\t-c    : include date and time on each line\n");
 	printf("\t-m X  : ignore failures that take less than X milliseconds\n");
 	printf("\t-.	: print a dot (.) for every ignored failure\n");
-	printf("\t-w X  : wait at most X milliseconds for each probe; if it takes\n");
-	printf("\t        longer, give up on that probe and continue\n");
+	printf("\t-w X  : exit the program (code 3) after waiting a total of X milliseconds\n");
+	printf("\t        without a response.  Each response restarts the count.\n");
+	printf("\t-p X  : wait at most X milliseconds for each ping, then count it as\n");
+	printf("\t        failed and carry on\n");
 	printf("\t-l    : print debug log\n");
 	printf("\t-v    : print version and exit\n");
+	printf("\n");
+	printf("Exit codes: 0 all pings answered, 1 none answered (or usage/version shown),\n");
+	printf("            2 some answered, 3 -w limit reached, 255 startup error\n");
 	printf("\n");
 
 	exit(1);
@@ -188,6 +186,20 @@ char* require_value(int argc, char **argv, unsigned int &i, char opt) {
 		usage();
 	}
 	return argv[++i];
+}
+
+// As require_value(), but the value must be a whole number from lo to hi.
+int require_number(int argc, char **argv, unsigned int &i, char opt, long lo, long hi) {
+	const char *text = require_value(argc, argv, i, opt);
+	char *end = NULL;
+	errno = 0;
+	long value = strtol(text, &end, 10);
+	if (end == text || *end != '\0' || errno == ERANGE || value < lo || value > hi) {
+		cout << "Error: option -" << opt << " needs a whole number from " << lo
+			<< " to " << hi << ", not '" << text << "'." << endl;
+		usage();
+	}
+	return (int) value;
 }
 
 void print_error( DWORD errcode) {
@@ -229,11 +241,9 @@ struct LocalMac {
 std::vector<LocalMac> local_macs;
 
 // Enumerate the local adapters and remember each adapter's MAC address.
-// This is the basis of the defensive validation: SendARP answers certain
-// destinations (subnet broadcast, the network address, the host's own IP,
-// etc.) internally by handing back the local adapter's MAC without ever
-// emitting an ARP request.  By knowing our own MACs we can recognise and flag
-// those replies instead of presenting them as a genuine remote host.
+// SendARP answers some destinations (such as the subnet broadcast address) by
+// handing back the local adapter's MAC without sending an ARP request.  Knowing
+// our own MACs lets us flag those replies.
 void collect_local_macs() {
 	ULONG buflen = 15000;
 	IP_ADAPTER_ADDRESSES *addrs = NULL;
@@ -355,16 +365,16 @@ int __cdecl main(int argc, char **argv)
 	
 	int success_counter = 0;
 	int failure_counter = 0;
-	int deferred_counter = 0;
 
 	int minimum_milliseconds = 0;
 	bool verbose = false;
 	bool print_dots = false;
 
-	SetConsoleCtrlHandler((PHANDLER_ROUTINE)&controlc, TRUE);
-	CTRL_C_ABORT = 0;
+	SetConsoleCtrlHandler(controlc, TRUE);
 
-	int wait_milliseconds = -1;
+	int wait_milliseconds = -1;		// -w: total wait without a response before we exit
+	int probe_milliseconds = -1;	// -p: longest wait for any one ping
+	double waited_ms = 0;			// time spent waiting since the last response
 
 	// Start Winsock up
     WSAData wsaData;
@@ -383,14 +393,11 @@ int __cdecl main(int argc, char **argv)
         for (i = 1; i < (unsigned int) argc; i++) {
             if ((argv[i][0] == '-') || (argv[i][0] == '/')) {
                 switch (tolower(argv[i][1])) {
-                /*case 'l':
-                    PhysAddrLen = (ULONG) atol(argv[++i]);
-                    break;*/
 				case '.':
 					print_dots = true;
 					break;
 				case 'm':
-					minimum_milliseconds = atoi(require_value(argc, argv, i, 'm'));
+					minimum_milliseconds = require_number(argc, argv, i, 'm', 0, INT_MAX);
 					break;
 				case 'l':
 					verbose = true;
@@ -410,7 +417,7 @@ int __cdecl main(int argc, char **argv)
                     break;
                 }
 				case 'n':
-					times_to_ping = atoi(require_value(argc, argv, i, 'n'));
+					times_to_ping = require_number(argc, argv, i, 'n', 1, INT_MAX);
 					break;
 				case 't':
 					times_to_ping = -1;
@@ -419,10 +426,13 @@ int __cdecl main(int argc, char **argv)
 					auto_exit_on_success = 1;
 					break;
 				case 'i':
-					ping_interval = atoi(require_value(argc, argv, i, 'i'));
+					ping_interval = require_number(argc, argv, i, 'i', 0, INT_MAX / 1000);
 					break;
 				case 'w':
-					wait_milliseconds = atoi(require_value(argc, argv, i, 'w'));
+					wait_milliseconds = require_number(argc, argv, i, 'w', 1, INT_MAX);
+					break;
+				case 'p':
+					probe_milliseconds = require_number(argc, argv, i, 'p', 1, INT_MAX);
 					break;
 				case 'v':
 					version();
@@ -456,47 +466,87 @@ int __cdecl main(int argc, char **argv)
 		return 255;
 	}
 
+	// Never deleted: its thread may still be inside SendARP when we exit.
+	ArpWorker *worker = NULL;
+	try {
+		worker = new ArpWorker();
+	} catch (const std::system_error &) {
+		cout << "Error: could not start the ARP worker thread." << endl;
+		return 255;
+	}
+
+	bool flush_warned = false;
+
 	while ( (loopcounter < times_to_ping || times_to_ping == -1 ) && CTRL_C_ABORT == 0) {
 
 		if (clear_arp == 1) {
-			system("arp -d * > NUL");
+			// index 0 means every interface
+			DWORD flush_ret = FlushIpNetTable2(AF_INET, 0);
+			if (flush_ret != NO_ERROR && !flush_warned) {
+				flush_warned = true;
+				if (flush_ret == ERROR_ACCESS_DENIED) {
+					cout << "Warning: could not clear the ARP cache.  -d requires Administrator." << endl;
+				} else {
+					cout << "Warning: could not clear the ARP cache (error " << flush_ret << ")." << endl;
+				}
+			}
 		}
 
-		// Run the probe with the (optional) -w deadline.  SendARP itself can't
-		// be interrupted, so wait_milliseconds bounds how long we wait, not the
-		// call; on timeout we abandon the attempt and treat it as a failure.
 		bool done = false;
 		bool timed_out = false;
 		while (!done) {
 
-			ArpResult probe = send_arp_timed(DestIp, SrcIp, wait_milliseconds);
+			// Wait no longer than -p allows, or than what is left of -w.
+			int limit = probe_milliseconds;
+			if (wait_milliseconds > 0) {
+				int left = (int) ceil(wait_milliseconds - waited_ms);
+				if (limit < 0 || left < limit) {
+					limit = left;
+				}
+			}
+
+			Clock::time_point attempt = Clock::now();
+			ArpResult probe = worker->probe(DestIp, SrcIp, limit);
 
 			dwRetVal = probe.ret;
 			response_time = probe.response_ms;
 			timed_out = !probe.completed;
-
-			memset(&MacAddr, 0xff, sizeof (MacAddr));
+			memcpy(&MacAddr, probe.mac, sizeof (MacAddr));
 			PhysAddrLen = probe.physLen;
-			if (probe.completed) {
-				memcpy(&MacAddr, probe.mac, sizeof (MacAddr));
-			}
 
-			if ( !timed_out && (dwRetVal != NO_ERROR) && (response_time < minimum_milliseconds)) {
-				// we got an error, but it happened faster than our minimum so lets ignore it.
+			// We got an error, but if it happened faster than our minimum we ignore it.
+			bool ignored = !timed_out && (dwRetVal != NO_ERROR) && (response_time < minimum_milliseconds);
+			if (ignored) {
 				if (print_dots && !verbose) {
-					cout << ".";
+					cout << "." << flush;
 				}
 				if (verbose) {
 					cout << "(Error ignored due to minimum time threshold.)\n";
 					print_error(dwRetVal);
 				}
-			} else {
-				done = true;
+				Sleep(10);	// don't spin if the errors come back instantly
 			}
 
+			if (dwRetVal == NO_ERROR) {
+				waited_ms = 0;
+			} else {
+				waited_ms += ms_since(attempt);
+				if (wait_milliseconds > 0 && waited_ms >= wait_milliseconds) {
+					cout << "Timeout Abort" << endl;
+					WSACleanup();
+					return 3;
+				}
+			}
+
+			done = !ignored;
+			if (ignored && CTRL_C_ABORT != 0) {
+				break;
+			}
 		}
 
-		
+		if (!done) {
+			break;	// CTRL-C while retrying ignored errors
+		}
 
 		// Timestamp variables
 		time_t rawtime;
@@ -531,7 +581,7 @@ int __cdecl main(int argc, char **argv)
 
 			bPhysAddr = (BYTE *) & MacAddr;
 			if (PhysAddrLen) {
-				for (i = 0; i < (int) PhysAddrLen; i++) {
+				for (i = 0; i < PhysAddrLen; i++) {
 					if (i == (PhysAddrLen - 1))
 						printf("%.2X", (int) bPhysAddr[i]);
 					else
@@ -545,7 +595,7 @@ int __cdecl main(int argc, char **argv)
 	    } else {
 			failure_counter++;
 			if (timed_out) {
-				cout << "No response (timed out after " << wait_milliseconds << "ms).  ";
+				cout << "No response (timed out after " << probe_milliseconds << "ms).  ";
 			} else {
 				cout << "No response.  ";
 			}
@@ -562,31 +612,21 @@ int __cdecl main(int argc, char **argv)
 		cout << response_time << "ms";
 		cout << endl;
 
-		// Defensive validation of the reply.  SendARP resolves some
-		// destinations internally and returns a MAC without ever putting an
-		// ARP request on the wire, so the "reply" does not identify a remote
-		// host.  Known cases: the subnet broadcast (e.g. 192.168.1.255), the
-		// network address, multicast, and the host's own IP.  Flag them so the
-		// MAC above is not mistaken for a genuine on-segment neighbour.
+		// A MAC doesn't always mean a remote host answered: Windows can answer
+		// for broadcast addresses and our own IP without sending an ARP request.
 		if (dwRetVal == NO_ERROR) {
 			unsigned char first_octet = (unsigned char) (DestIp & 0xFF);
-			BYTE *replyMac = (BYTE *) &MacAddr;
 
 			if (DestIp == INADDR_BROADCAST) {
-				// inet_pton() parses 255.255.255.255 correctly, so this target
-				// now reaches SendARP (which answers it locally).
-				cout << "  Note: " << DestIpString << " is the limited broadcast "
-					<< "address; SendARP does not ARP for it, so the MAC above is "
-					<< "local, not a remote host." << endl;
+				cout << "  Note: " << DestIpString << " is the limited broadcast address, "
+					<< "so this MAC does not identify a single host." << endl;
 			} else if (first_octet >= 224 && first_octet <= 239) {
-				cout << "  Note: " << DestIpString << " is a multicast address; "
-					<< "SendARP does not use ARP to resolve multicast, so the MAC "
-					<< "above does not identify a host." << endl;
-			} else if (is_local_mac(replyMac, PhysAddrLen)) {
-				cout << "  Note: the reply MAC matches a local network adapter.  "
-					<< "The target is likely a broadcast, network, or local "
-					<< "address that SendARP answered internally without sending "
-					<< "an ARP request on the wire." << endl;
+				cout << "  Note: " << DestIpString << " is a multicast address, "
+					<< "so this MAC does not identify a single host." << endl;
+			} else if (is_local_mac((BYTE *) &MacAddr, PhysAddrLen)) {
+				cout << "  Note: this MAC belongs to one of this computer's own adapters.  "
+					<< "The target is probably a broadcast address or this computer's "
+					<< "own address." << endl;
 			}
 		}
 
