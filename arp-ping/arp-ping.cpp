@@ -170,7 +170,8 @@ void usage()
 	printf("\t-v    : print version and exit\n");
 	printf("\n");
 	printf("Exit codes: 0 all pings answered, 1 none answered (or usage/version shown),\n");
-	printf("            2 some answered, 3 -w limit reached, 255 startup error\n");
+	printf("            2 some answered, 3 -w limit reached,\n");
+	printf("            4 target can't be tested (such as a broadcast address), 255 startup error\n");
 	printf("\n");
 
 	exit(1);
@@ -232,69 +233,69 @@ void print_error( DWORD errcode) {
 
 }
 
-// Physical (MAC) addresses of this machine's own network adapters.  Populated
-// once at startup by collect_local_macs().
-struct LocalMac {
-	BYTE bytes[8];
-	ULONG len;
-};
-std::vector<LocalMac> local_macs;
+// Windows handles some targets itself, without sending an ARP request.  SendARP
+// may still report success for them (giving our own MAC), but nothing was
+// tested and the time means nothing.  Returns what kind of address the target
+// is if it is one of those, or NULL if it can be tested.
+const char *untestable_reason(IPAddr target)
+{
+	unsigned long ip = ntohl(target);
 
-// Enumerate the local adapters and remember each adapter's MAC address.
-// SendARP answers some destinations (such as the subnet broadcast address) by
-// handing back the local adapter's MAC without sending an ARP request.  Knowing
-// our own MACs lets us flag those replies.
-void collect_local_macs() {
-	ULONG buflen = 15000;
+	if (ip == 0xffffffffUL) {
+		return "the limited broadcast address";
+	}
+	if ((ip >> 28) == 0xe) {
+		return "a multicast address";
+	}
+	if ((ip >> 24) == 127) {
+		return "a loopback address";
+	}
+
+	// The rest depends on this computer's own addresses and subnets.
+	ULONG buflen = 16384;
+	std::vector<ULONGLONG> buf;		// ULONGLONG keeps the structures aligned
 	IP_ADAPTER_ADDRESSES *addrs = NULL;
 	ULONG ret = ERROR_BUFFER_OVERFLOW;
-	int tries = 0;
-
-	while (ret == ERROR_BUFFER_OVERFLOW && tries < 3) {
-		addrs = (IP_ADAPTER_ADDRESSES *) malloc(buflen);
-		if (addrs == NULL) {
-			return;
-		}
-		ret = GetAdaptersAddresses(AF_UNSPEC,
-			GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST |
-			GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+	for (int tries = 0; ret == ERROR_BUFFER_OVERFLOW && tries < 3; tries++) {
+		buf.resize(buflen / sizeof(ULONGLONG) + 1);
+		addrs = (IP_ADAPTER_ADDRESSES *) &buf[0];
+		ret = GetAdaptersAddresses(AF_INET,
+			GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
 			NULL, addrs, &buflen);
-		if (ret == ERROR_BUFFER_OVERFLOW) {
-			free(addrs);
-			addrs = NULL;
-			tries++;
-		}
+	}
+	if (ret != NO_ERROR) {
+		return NULL;
 	}
 
-	if (ret == NO_ERROR && addrs != NULL) {
-		for (IP_ADAPTER_ADDRESSES *a = addrs; a != NULL; a = a->Next) {
-			if (a->PhysicalAddressLength == 0) {
+	const char *reason = NULL;
+	for (IP_ADAPTER_ADDRESSES *a = addrs; a != NULL; a = a->Next) {
+		if (a->OperStatus != IfOperStatusUp) {
+			continue;
+		}
+		for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u != NULL; u = u->Next) {
+			if (u->Address.lpSockaddr->sa_family != AF_INET) {
 				continue;
 			}
-			LocalMac m;
-			m.len = a->PhysicalAddressLength;
-			if (m.len > sizeof(m.bytes)) {
-				m.len = sizeof(m.bytes);
+			unsigned long own = ntohl(((struct sockaddr_in *) u->Address.lpSockaddr)->sin_addr.s_addr);
+			if (ip == own) {
+				return "one of this computer's own addresses";
 			}
-			memcpy(m.bytes, a->PhysicalAddress, m.len);
-			local_macs.push_back(m);
+			// /31 and /32 have no network or broadcast address
+			int prefix = u->OnLinkPrefixLength;
+			if (prefix < 1 || prefix > 30) {
+				continue;
+			}
+			unsigned long host_bits = 0xffffffffUL >> prefix;
+			if ((ip | host_bits) == (own | host_bits)) {
+				if ((ip & host_bits) == host_bits) {
+					reason = "the broadcast address of a local network";
+				} else if ((ip & host_bits) == 0) {
+					reason = "the network address of a local network";
+				}
+			}
 		}
 	}
-
-	if (addrs != NULL) {
-		free(addrs);
-	}
-}
-
-// True if the given MAC belongs to one of this machine's own adapters.
-bool is_local_mac(const BYTE *mac, ULONG len) {
-	for (size_t j = 0; j < local_macs.size(); j++) {
-		if (local_macs[j].len == len &&
-			memcmp(local_macs[j].bytes, mac, len) == 0) {
-			return true;
-		}
-	}
-	return false;
+	return reason;
 }
 
 // Resolve pcHost (a dotted IPv4 literal or a DNS name) to an IPv4 address.
@@ -384,10 +385,6 @@ int __cdecl main(int argc, char **argv)
         return 255;
     }
 
-	// Remember our own adapter MACs so we can flag SendARP replies that are
-	// answered locally rather than by a real remote host (see below).
-	collect_local_macs();
-
     if (argc > 1) {
         for (i = 1; i < (unsigned int) argc; i++) {
             if ((argv[i][0] == '-') || (argv[i][0] == '/')) {
@@ -464,6 +461,14 @@ int __cdecl main(int argc, char **argv)
 	if (!LookupAddress(DestIpString, DestIp)) {
 		cout << "Error: could not determine IP address for " << DestIpString << endl;
 		return 255;
+	}
+
+	const char *untestable = untestable_reason(DestIp);
+	if (untestable != NULL) {
+		cout << "Not tested: " << DestIpString << " is " << untestable << "." << endl;
+		cout << "Windows does not send an ARP request for it, so there is nothing to time." << endl;
+		WSACleanup();
+		return 4;
 	}
 
 	// Never deleted: its thread may still be inside SendARP when we exit.
@@ -596,24 +601,6 @@ int __cdecl main(int argc, char **argv)
 		
 		cout << response_time << "ms";
 		cout << endl;
-
-		// A MAC doesn't always mean a remote host answered: Windows can answer
-		// for broadcast addresses and our own IP without sending an ARP request.
-		if (dwRetVal == NO_ERROR) {
-			unsigned char first_octet = (unsigned char) (DestIp & 0xFF);
-
-			if (DestIp == INADDR_BROADCAST) {
-				cout << "  Note: " << DestIpString << " is the limited broadcast address, "
-					<< "so this MAC does not identify a single host." << endl;
-			} else if (first_octet >= 224 && first_octet <= 239) {
-				cout << "  Note: " << DestIpString << " is a multicast address, "
-					<< "so this MAC does not identify a single host." << endl;
-			} else if (is_local_mac((BYTE *) &MacAddr, PhysAddrLen)) {
-				cout << "  Note: this MAC belongs to one of this computer's own adapters.  "
-					<< "The target is probably a broadcast address or this computer's "
-					<< "own address." << endl;
-			}
-		}
 
 		number_of_pings++;
 		loopcounter++;
